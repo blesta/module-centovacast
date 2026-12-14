@@ -857,9 +857,10 @@ class Centovacast extends Module
                     $row->meta->use_ssl
                 );
 
-                // Select random hosting server
-                $servers = $this->parseResponse($api->listServers());
-                $params['rpchostid'] = $servers[array_rand($servers)]->id;
+                // Select a random hosting server, if the account is permitted to list them
+                if (($host_id = $this->getHostingServerId($api)) !== null) {
+                    $params['rpchostid'] = $host_id;
+                }
 
                 $result = $this->parseResponse($api->createAccount($params));
             } catch (\Throwable $e) {
@@ -1609,7 +1610,15 @@ class Centovacast extends Module
 
             $response = $api->sanityCheck();
 
-            $row = $this->getModuleRow();
+            // The sanity check is restricted to administrators, so fall back to listing accounts,
+            // which resellers are permitted to call, to verify reseller credentials
+            if ($this->isResellerUnauthorizedResponse($response)) {
+                $this->log($hostname, json_encode($response), 'output', true);
+                $this->log($hostname . '|listaccounts', json_encode(compact('hostname', 'username')), 'input', true);
+
+                $response = $api->listAccounts();
+            }
+
             $success = true;
 
             // Set internal error
@@ -1619,7 +1628,8 @@ class Centovacast extends Module
             }
 
             if (($response->type ?? '') == 'error') {
-                $this->Input->setErrors(['api' => ['error' => $response->response->message]]);
+                $message = $response->response->message ?? Language::_('Centovacast.!error.api.internal', true);
+                $this->Input->setErrors(['api' => ['error' => $message]]);
                 $success = false;
             }
 
@@ -1631,6 +1641,63 @@ class Centovacast extends Module
         }
 
         return false;
+    }
+
+    /**
+     * Determines whether the given API response is an error caused by a reseller account
+     * calling a method that is restricted to administrators
+     *
+     * @param stdClass|null $response The response from the API
+     * @return bool True if the response is a reseller authorization error, false otherwise
+     */
+    private function isResellerUnauthorizedResponse($response)
+    {
+        if (($response->type ?? '') != 'error') {
+            return false;
+        }
+
+        $message = strtolower((string) ($response->response->message ?? ''));
+
+        return str_contains($message, 'unauthorized') && str_contains($message, 'reseller');
+    }
+
+    /**
+     * Fetches the ID of a hosting server on which to create a new account. Listing
+     * hosting servers is restricted to administrators, so when using reseller
+     * credentials no host is returned and CentovaCast selects the reseller's server.
+     *
+     * @param CentovacastApi $api The CentovaCast API
+     * @return int|null The ID of a randomly selected hosting server, or null if none are available
+     */
+    private function getHostingServerId($api)
+    {
+        $row = $this->getModuleRow();
+        $hostname = $row->meta->hostname ?? '';
+
+        $this->log($hostname . '|listhosts', serialize([]), 'input', true);
+        $response = $api->listServers();
+
+        if (empty($response) || ($response->type ?? '') == 'error') {
+            // Log the failure, but do not set an input error so provisioning may continue
+            $this->log($hostname, serialize($response), 'output', $this->isResellerUnauthorizedResponse($response));
+
+            return null;
+        }
+
+        $this->log($hostname, serialize($response), 'output', true);
+
+        $servers = array_values(array_filter(
+            (array) ($response->response->data ?? []),
+            function ($server) {
+                return isset($server->id);
+            }
+        ));
+
+        if (empty($servers)) {
+            return null;
+        }
+
+        return $servers[array_rand($servers)]->id;
     }
 
     /**
@@ -1750,14 +1817,13 @@ class Centovacast extends Module
         $row = $this->getModuleRow();
         $success = true;
 
-        if ($response->type == 'error') {
-            $this->Input->setErrors(['api' => ['error' => $response->response->message]]);
-            $success = false;
-        }
-
-        // Set internal error
         if (empty($response)) {
+            // Set internal error
             $this->Input->setErrors(['api' => ['internal' => Language::_('Centovacast.!error.api.internal', true)]]);
+            $success = false;
+        } elseif (($response->type ?? '') == 'error') {
+            $message = $response->response->message ?? Language::_('Centovacast.!error.api.internal', true);
+            $this->Input->setErrors(['api' => ['error' => $message]]);
             $success = false;
         }
 
